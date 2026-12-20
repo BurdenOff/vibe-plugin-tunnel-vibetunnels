@@ -44,6 +44,7 @@ function isProcessAlive(pid: number | undefined): boolean {
 }
 
 const KEY_TOKEN_PREFIX = "token:";
+const KEY_SESSION_TOKEN_PREFIX = "session-token:";
 const SAFE_TUNNEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const KILL_CONFIRM_MS = 500;
 const KILL_CONFIRM_POLL_MS = 25;
@@ -461,6 +462,8 @@ export class VibeTunnelsProvider implements TunnelProvider {
       serverPort: hint.serverPort,
       token: hint.token,
       useEnvToken: true,
+      sessionToken: hint.sessionToken,
+      useEnvSessionToken: true,
       proxyName: hint.proxyName,
       protocol: req.protocol,
       localHost,
@@ -484,12 +487,24 @@ export class VibeTunnelsProvider implements TunnelProvider {
     }
 
     try {
-      // Persist the frps auth token exclusively in encrypted agent storage.
+      // Persist the frps auth token and per-session hook token exclusively in
+      // encrypted agent storage (BOFF-17643, BOFF-26435).
       await this.storage.set(
         STORAGE_NS,
         KEY_TOKEN_PREFIX + tunnelId,
         hint.token,
       );
+      if (hint.sessionToken) {
+        await this.storage.set(
+          STORAGE_NS,
+          KEY_SESSION_TOKEN_PREFIX + tunnelId,
+          hint.sessionToken,
+        );
+      } else {
+        await this.storage
+          .delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId)
+          .catch(() => undefined);
+      }
 
       const nowMs = this.now();
       const expiresAt = resolveSessionExpiry(req, nowMs);
@@ -538,6 +553,9 @@ export class VibeTunnelsProvider implements TunnelProvider {
       safeUnlinkConfig(configPath);
       await this.storage
         .delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId)
+        .catch(() => undefined);
+      await this.storage
+        .delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId)
         .catch(() => undefined);
       throw err;
     }
@@ -591,11 +609,20 @@ export class VibeTunnelsProvider implements TunnelProvider {
       STORAGE_NS,
       KEY_TOKEN_PREFIX + tunnelId,
     );
+    const storedSessionToken = await this.storage.get(
+      STORAGE_NS,
+      KEY_SESSION_TOKEN_PREFIX + tunnelId,
+    );
 
     this.log.info(`Spawning frpc for tunnel ${tunnelId}`);
     const frpcEnv: Record<string, string | undefined> = { ...process.env };
+    delete frpcEnv["VIBE_FRPC_AUTH_TOKEN"];
+    delete frpcEnv["VIBE_FRPC_SESSION_TOKEN"];
     if (storedToken) {
       frpcEnv["VIBE_FRPC_AUTH_TOKEN"] = storedToken;
+    }
+    if (storedSessionToken) {
+      frpcEnv["VIBE_FRPC_SESSION_TOKEN"] = storedSessionToken;
     }
     const proc = Bun.spawn([frpcPath, "-c", configPath], {
       stdin: "ignore",
@@ -752,6 +779,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
     await this.saveTunnels(tunnels.filter((t) => t.id !== tunnelId));
     await this.storage.delete(STORAGE_NS, KEY_SESSIONS_PREFIX + tunnelId);
     await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
+    await this.storage.delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId);
 
     safeUnlinkConfig(metaConfigPath);
     if (SAFE_TUNNEL_ID_RE.test(tunnelId) && !tunnelId.includes("..")) {
@@ -775,6 +803,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
       safeUnlinkConfig(resolveSafeConfigPath(tunnelId));
     }
     await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
+    await this.storage.delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId);
 
     // Without a fresh controlPlanePayload from the backend we cannot
     // re-issue here. The caller (backend) is expected to mint a new
