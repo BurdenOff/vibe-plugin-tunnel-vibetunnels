@@ -13,6 +13,19 @@ export interface FrpcConfigInput {
    * auth token into the TOML file on disk (BOFF-17643).
    */
   useEnvToken?: boolean;
+  /**
+   * Per-session opaque token sent to `frps` under top-level `[metadatas]`
+   * so the server-plugin hook (`POST /api/internal/frps/hook`) can authorize
+   * this exact tunnel session independently of the shared wire token
+   * (BOFF-26435).
+   */
+  sessionToken?: string;
+  /**
+   * When true, emit an `frpc` Go-template environment variable reference
+   * (`{{ .Envs.VIBE_FRPC_SESSION_TOKEN }}`) instead of serializing the raw
+   * session token into the TOML file on disk (BOFF-26435, BOFF-17643).
+   */
+  useEnvSessionToken?: boolean;
   proxyName: string;
   protocol: "http" | "https" | "tcp" | "udp";
   localHost: string;
@@ -87,6 +100,9 @@ export function buildFrpcConfig(input: FrpcConfigInput): string {
   // validate upstream) cannot TOML-inject additional directives.
   assertHostnameSafe("serverAddr", input.serverAddr);
   assertTomlSafe("token", input.token);
+  if (input.sessionToken !== undefined) {
+    assertTomlSafe("sessionToken", input.sessionToken);
+  }
   assertTomlSafe("proxyName", input.proxyName);
   assertHostnameSafe("localHost", input.localHost);
   if (input.managedHostname)
@@ -121,6 +137,15 @@ export function buildFrpcConfig(input: FrpcConfigInput): string {
       : `token = "${input.token}"`,
   );
   lines.push("");
+  if (input.sessionToken !== undefined) {
+    lines.push("[metadatas]");
+    lines.push(
+      input.useEnvSessionToken
+        ? `sessionToken = "{{ .Envs.VIBE_FRPC_SESSION_TOKEN }}"`
+        : `sessionToken = "${input.sessionToken}"`,
+    );
+    lines.push("");
+  }
   if (input.tlsEnable) {
     lines.push("[transport.tls]");
     lines.push("enable = true");
@@ -189,6 +214,7 @@ export function extractFrpsHint(req: IssueSessionRequest): {
   serverAddr: string;
   serverPort: number;
   token: string;
+  sessionToken?: string;
   proxyName: string;
   tlsEnable?: boolean;
   tcpmuxRoutingKey?: string;
@@ -203,6 +229,7 @@ export function extractFrpsHint(req: IssueSessionRequest): {
   const serverPort =
     payload["serverPort"] ?? payload["shardPort"] ?? payload["port"];
   const token = payload["token"] ?? payload["authToken"];
+  const rawSessionToken = payload["sessionToken"] ?? payload["session_token"];
   const proxyName =
     payload["proxyName"] ?? payload["name"] ?? payload["serviceName"];
   if (typeof serverAddr !== "string") {
@@ -214,6 +241,18 @@ export function extractFrpsHint(req: IssueSessionRequest): {
   if (typeof token !== "string") {
     throw new Error("controlPlanePayload.token is required");
   }
+  let sessionToken: string | undefined;
+  if (rawSessionToken !== undefined && rawSessionToken !== null) {
+    if (
+      typeof rawSessionToken !== "string" ||
+      rawSessionToken.trim().length === 0
+    ) {
+      throw new Error(
+        "controlPlanePayload.sessionToken must be a non-empty string",
+      );
+    }
+    sessionToken = rawSessionToken.trim();
+  }
   if (typeof proxyName !== "string") {
     throw new Error("controlPlanePayload.proxyName is required");
   }
@@ -221,6 +260,7 @@ export function extractFrpsHint(req: IssueSessionRequest): {
     serverAddr,
     serverPort,
     token,
+    sessionToken,
     proxyName,
     tlsEnable:
       typeof payload["tlsEnable"] === "boolean"
