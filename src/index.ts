@@ -58,30 +58,35 @@ const PLUGIN_VERSION = readPackageVersion();
  * it. frp's release assets do NOT publish a "latest" alias, so the version is
  * pinned. Once cached the binary is reused.
  */
-const FRP_VER = "0.69.0";
+const FRP_VER = "0.72.1";
 const FRPC_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
   "linux-x64": {
     url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_linux_amd64.tar.gz`,
+    sha256: "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394",
     archive: "tar.gz",
     binaryWithinArchive: `frp_${FRP_VER}_linux_amd64/frpc`,
   },
   "linux-arm64": {
     url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_linux_arm64.tar.gz`,
+    sha256: "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d",
     archive: "tar.gz",
     binaryWithinArchive: `frp_${FRP_VER}_linux_arm64/frpc`,
   },
   "darwin-x64": {
     url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_darwin_amd64.tar.gz`,
+    sha256: "01fd607f73775a79dc7dd4288413b5e0f8efcf790182f05b6ea979e7d88ae039",
     archive: "tar.gz",
     binaryWithinArchive: `frp_${FRP_VER}_darwin_amd64/frpc`,
   },
   "darwin-arm64": {
     url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_darwin_arm64.tar.gz`,
+    sha256: "05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc",
     archive: "tar.gz",
     binaryWithinArchive: `frp_${FRP_VER}_darwin_arm64/frpc`,
   },
   "win32-x64": {
     url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_windows_amd64.zip`,
+    sha256: "a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25",
     archive: "zip",
     binaryWithinArchive: `frp_${FRP_VER}_windows_amd64/frpc.exe`,
   },
