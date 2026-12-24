@@ -37,6 +37,26 @@ export interface FrpcConfigInput {
    * is TLS end-to-end. Defaults to false for legacy plain-TCP shards.
    */
   tlsEnable?: boolean;
+  /**
+   * Name the server certificate must match (BOFF-26435). Written as
+   * `transport.tls.serverName`; defaults to `serverAddr` when TLS is on.
+   */
+  tlsServerName?: string;
+  /**
+   * CA file frpc verifies the server certificate against. frpc skips
+   * verification when no CA file is set, so a TLS tunnel without one would
+   * hand its tokens to any server that answers; the plugin always sets it.
+   */
+  trustedCaFile?: string;
+  /**
+   * Visitor sign-in for web and tcpmux proxies. The server's session hook
+   * enforces the stored values whatever the client sends; the client sends
+   * them too so frps asks for them even before the hook rewrites the proxy.
+   * The password is only ever read from `VIBE_FRPC_HTTP_PASSWORD`.
+   */
+  httpUser?: string;
+  /** Seconds between heartbeats; the server's session hook checks each one. */
+  heartbeatIntervalSeconds?: number;
   managedHostname?: string;
   /**
    * Pre-computed subdomain prefix (e.g. `testing` for
@@ -67,6 +87,19 @@ export interface FrpcConfigInput {
 // never be instructed to talk to a different server or expose an
 // attacker-chosen port on the developer's machine.
 const TOML_SAFE_RE = /^[A-Za-z0-9._:/-]+$/;
+const HTTP_USER_RE = /^[A-Za-z0-9._@-]{1,128}$/;
+// A local file path goes into a TOML literal (single-quoted) string, which has
+// no escapes: refuse quotes and control characters instead of escaping.
+function isUnsafePath(path: string): boolean {
+  for (const ch of path) {
+    const code = ch.charCodeAt(0);
+    if (ch === "'" || code < 0x20 || code === 0x7f) return true;
+  }
+  return path.length === 0;
+}
+
+/** Default heartbeat: the server refuses a revoked session at the next one. */
+export const DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 20;
 const HOSTNAME_SAFE_RE = /^[A-Za-z0-9._*-]+$/;
 
 function assertTomlSafe(label: string, value: string): void {
@@ -102,6 +135,25 @@ export function buildFrpcConfig(input: FrpcConfigInput): string {
   assertTomlSafe("token", input.token);
   if (input.sessionToken !== undefined) {
     assertTomlSafe("sessionToken", input.sessionToken);
+  }
+  if (input.tlsServerName !== undefined)
+    assertHostnameSafe("tlsServerName", input.tlsServerName);
+  if (input.trustedCaFile !== undefined && isUnsafePath(input.trustedCaFile)) {
+    throw new Error(
+      "vibe-plugin-tunnel-vibetunnels: invalid trustedCaFile path",
+    );
+  }
+  if (input.httpUser !== undefined && !HTTP_USER_RE.test(input.httpUser)) {
+    throw new Error(
+      "vibe-plugin-tunnel-vibetunnels: invalid httpUser — use letters, digits and . _ @ -",
+    );
+  }
+  const heartbeat =
+    input.heartbeatIntervalSeconds ?? DEFAULT_HEARTBEAT_INTERVAL_SECONDS;
+  if (!Number.isInteger(heartbeat) || heartbeat < 5 || heartbeat > 300) {
+    throw new Error(
+      "vibe-plugin-tunnel-vibetunnels: heartbeat interval must be 5-300 seconds",
+    );
   }
   assertTomlSafe("proxyName", input.proxyName);
   assertHostnameSafe("localHost", input.localHost);
@@ -146,9 +198,21 @@ export function buildFrpcConfig(input: FrpcConfigInput): string {
     );
     lines.push("");
   }
+  // Explicit heartbeats: frp turns them off by default when TCP multiplexing
+  // is on, and the server's session hook checks revocation, expiry and plan
+  // limits on each one (BOFF-26435).
+  lines.push("[transport]");
+  lines.push(`heartbeatInterval = ${heartbeat}`);
+  lines.push(`heartbeatTimeout = ${heartbeat * 3}`);
+  lines.push("");
   if (input.tlsEnable) {
     lines.push("[transport.tls]");
     lines.push("enable = true");
+    // Verify the server certificate and its name (BOFF-26435).
+    lines.push(`serverName = "${input.tlsServerName ?? input.serverAddr}"`);
+    if (input.trustedCaFile !== undefined) {
+      lines.push(`trustedCaFile = '${input.trustedCaFile}'`);
+    }
     lines.push("");
   }
   // frpc (>= 0.64) rejects the inline `log.to` / `log.level` syntax with
@@ -171,10 +235,22 @@ export function buildFrpcConfig(input: FrpcConfigInput): string {
     lines.push(`multiplexer = "httpconnect"`);
     lines.push(`customDomains = ["${input.tcpmuxRoutingKey as string}"]`);
   } else {
-    lines.push(`type = "${input.protocol}"`);
+    // Public HTTPS ends at the load balancer in front of frps, which serves
+    // tunnels as virtual hosts over plain HTTP behind it; the server accepts
+    // only `http` and `tcpmux` proxies (BOFF-26435).
+    lines.push(
+      `type = "${input.protocol === "https" ? "http" : input.protocol}"`,
+    );
   }
   lines.push(`localIP = "${input.localHost}"`);
   lines.push(`localPort = ${input.localPort}`);
+  if (
+    input.httpUser !== undefined &&
+    (useTcpmux || input.protocol === "http" || input.protocol === "https")
+  ) {
+    lines.push(`httpUser = "${input.httpUser}"`);
+    lines.push(`httpPassword = "{{ .Envs.VIBE_FRPC_HTTP_PASSWORD }}"`);
+  }
 
   if (!useTcpmux && (input.protocol === "http" || input.protocol === "https")) {
     // When the backend pre-computed a `subdomain` prefix, emit it as the
@@ -217,12 +293,15 @@ export function extractFrpsHint(req: IssueSessionRequest): {
   sessionToken?: string;
   proxyName: string;
   tlsEnable?: boolean;
+  tlsServerName?: string;
   tcpmuxRoutingKey?: string;
   managedHostname?: string;
   subdomain?: string;
   customDomains?: string[];
   shardId?: string;
   sessionId?: string;
+  httpUser?: string;
+  httpPassword?: string;
 } {
   const payload = req.controlPlanePayload ?? {};
   const serverAddr = payload["serverAddr"] ?? payload["shardHost"];
@@ -265,6 +344,18 @@ export function extractFrpsHint(req: IssueSessionRequest): {
     tlsEnable:
       typeof payload["tlsEnable"] === "boolean"
         ? (payload["tlsEnable"] as boolean)
+        : undefined,
+    tlsServerName:
+      typeof payload["tlsServerName"] === "string"
+        ? (payload["tlsServerName"] as string)
+        : undefined,
+    httpUser:
+      typeof payload["httpUser"] === "string" && payload["httpUser"]
+        ? (payload["httpUser"] as string)
+        : undefined,
+    httpPassword:
+      typeof payload["httpPassword"] === "string" && payload["httpPassword"]
+        ? (payload["httpPassword"] as string)
         : undefined,
     tcpmuxRoutingKey:
       typeof payload["tcpmuxRoutingKey"] === "string"
