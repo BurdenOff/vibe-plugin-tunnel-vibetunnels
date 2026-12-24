@@ -207,6 +207,10 @@ export const createPlugin: VibePluginFactory = (
     version: PLUGIN_VERSION,
     description: "VibeTunnels frp-based tunnel provider",
     tags: ["backend", "provider"],
+    // The agent reaches /prereqs/status and /prereqs/install only under the
+    // plugin's own prefix; without one it treats the plugin as needing nothing
+    // and never downloads frpc.
+    apiPrefix: "/api/tunnel-vibetunnels",
     // The agent adds this to its tunnel-URL allow-list at registration, so the
     // thin agent never hardcodes a vibetunnels domain in its url-security layer.
     tunnelDomainSuffixes: [".vibetunnels.com"],

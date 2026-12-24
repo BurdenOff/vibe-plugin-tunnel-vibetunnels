@@ -31,7 +31,7 @@ export async function resolveFrpcBinary(): Promise<string> {
   if (resolved) return resolved;
 
   throw new FrpcNotFoundError(
-    "frpc binary not found. Run the plugin's /prereqs/install to auto-download it, install frpc manually, or set VIBETUNNELS_FRPC_PATH.",
+    "frpc is not installed. Restart the agent so it downloads frpc automatically, or install frpc yourself and set VIBETUNNELS_FRPC_PATH to its full path.",
   );
 }
 
