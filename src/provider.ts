@@ -23,6 +23,7 @@ import type { HostServices } from "@vibecontrols/plugin-sdk/contract";
 
 import { buildFrpcConfig, extractFrpsHint } from "./frpc-config.js";
 import { resolveFrpcBinary, verifyFrpc } from "./frpc-binary.js";
+import { VIBETUNNELS_TRUSTED_ROOTS_PEM } from "./trusted-roots.js";
 import {
   KEY_TUNNELS,
   KEY_SESSIONS_PREFIX,
@@ -45,6 +46,8 @@ function isProcessAlive(pid: number | undefined): boolean {
 
 const KEY_TOKEN_PREFIX = "token:";
 const KEY_SESSION_TOKEN_PREFIX = "session-token:";
+const KEY_HTTP_PASSWORD_PREFIX = "http-password:";
+const TRUSTED_ROOTS_FILE = "trusted-roots.pem";
 const SAFE_TUNNEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const KILL_CONFIRM_MS = 500;
 const KILL_CONFIRM_POLL_MS = 25;
@@ -165,6 +168,30 @@ export function resolveSafeConfigPath(tunnelId: string): string {
     );
   }
   return candidate;
+}
+
+/**
+ * CA file frpc verifies the VibeTunnels server certificate against
+ * (BOFF-26435). `VIBETUNNELS_TRUSTED_CA_FILE` points at another CA bundle,
+ * for a server with a private certificate; otherwise the bundled public roots
+ * are written to the plugin directory.
+ */
+export function resolveTrustedCaFile(): string {
+  const override = process.env["VIBETUNNELS_TRUSTED_CA_FILE"]?.trim();
+  if (override) {
+    if (!existsSync(override)) {
+      throw new Error(
+        `VIBETUNNELS_TRUSTED_CA_FILE points at ${override}, which does not exist. Fix the path or unset it to use the bundled roots.`,
+      );
+    }
+    return override;
+  }
+  const path = resolve(configDir(), TRUSTED_ROOTS_FILE);
+  writeFileSync(path, VIBETUNNELS_TRUSTED_ROOTS_PEM + "\n", {
+    encoding: "utf-8",
+    mode: 0o644,
+  });
+  return path;
 }
 
 function safeUnlinkConfig(candidatePath?: string): void {
@@ -469,6 +496,12 @@ export class VibeTunnelsProvider implements TunnelProvider {
       localHost,
       localPort: req.localPort,
       tlsEnable: hint.tlsEnable,
+      // Verify the server certificate before any token is sent (BOFF-26435).
+      ...(hint.tlsEnable && {
+        tlsServerName: hint.tlsServerName ?? hint.serverAddr,
+        trustedCaFile: resolveTrustedCaFile(),
+      }),
+      ...(hint.httpUser && hint.httpPassword && { httpUser: hint.httpUser }),
       tcpmuxRoutingKey: hint.tcpmuxRoutingKey,
       managedHostname: hint.managedHostname,
       // When the backend pre-computed a `subdomain` prefix (because the
@@ -503,6 +536,19 @@ export class VibeTunnelsProvider implements TunnelProvider {
       } else {
         await this.storage
           .delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId)
+          .catch(() => undefined);
+      }
+      // The visitor sign-in password stays in encrypted storage and reaches
+      // frpc through the environment, never the TOML file (BOFF-26435).
+      if (hint.httpUser && hint.httpPassword) {
+        await this.storage.set(
+          STORAGE_NS,
+          KEY_HTTP_PASSWORD_PREFIX + tunnelId,
+          hint.httpPassword,
+        );
+      } else {
+        await this.storage
+          .delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId)
           .catch(() => undefined);
       }
 
@@ -556,6 +602,9 @@ export class VibeTunnelsProvider implements TunnelProvider {
         .catch(() => undefined);
       await this.storage
         .delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId)
+        .catch(() => undefined);
+      await this.storage
+        .delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId)
         .catch(() => undefined);
       throw err;
     }
@@ -613,16 +662,24 @@ export class VibeTunnelsProvider implements TunnelProvider {
       STORAGE_NS,
       KEY_SESSION_TOKEN_PREFIX + tunnelId,
     );
+    const storedHttpPassword = await this.storage.get(
+      STORAGE_NS,
+      KEY_HTTP_PASSWORD_PREFIX + tunnelId,
+    );
 
     this.log.info(`Spawning frpc for tunnel ${tunnelId}`);
     const frpcEnv: Record<string, string | undefined> = { ...process.env };
     delete frpcEnv["VIBE_FRPC_AUTH_TOKEN"];
     delete frpcEnv["VIBE_FRPC_SESSION_TOKEN"];
+    delete frpcEnv["VIBE_FRPC_HTTP_PASSWORD"];
     if (storedToken) {
       frpcEnv["VIBE_FRPC_AUTH_TOKEN"] = storedToken;
     }
     if (storedSessionToken) {
       frpcEnv["VIBE_FRPC_SESSION_TOKEN"] = storedSessionToken;
+    }
+    if (storedHttpPassword) {
+      frpcEnv["VIBE_FRPC_HTTP_PASSWORD"] = storedHttpPassword;
     }
     const proc = Bun.spawn([frpcPath, "-c", configPath], {
       stdin: "ignore",
@@ -780,6 +837,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
     await this.storage.delete(STORAGE_NS, KEY_SESSIONS_PREFIX + tunnelId);
     await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
     await this.storage.delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId);
+    await this.storage.delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId);
 
     safeUnlinkConfig(metaConfigPath);
     if (SAFE_TUNNEL_ID_RE.test(tunnelId) && !tunnelId.includes("..")) {
@@ -804,6 +862,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
     }
     await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
     await this.storage.delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId);
+    await this.storage.delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId);
 
     // Without a fresh controlPlanePayload from the backend we cannot
     // re-issue here. The caller (backend) is expected to mint a new
