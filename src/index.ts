@@ -25,11 +25,16 @@ import type {
 } from "@vibecontrols/plugin-sdk/contract";
 import {
   installBinary,
-  resolveBinary,
   type BinaryDownload,
+  type InstallBinarySpec,
   type ToolPlatform,
 } from "@vibecontrols/plugin-sdk/install";
 
+import {
+  formatFrpcInstallMessage,
+  manualFrpcInstallCommand,
+  resolveFrpcBinarySync,
+} from "./frpc-binary.js";
 import { VibeTunnelsProvider } from "./provider.js";
 import { PROVIDER_NAME, type TunnelProvider } from "./types.js";
 
@@ -92,42 +97,62 @@ const FRPC_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
   },
 };
 
+export interface FrpcPrereqsDeps {
+  resolveFrpc?: () => string | null;
+  installFrpc?: (spec: InstallBinarySpec) => Promise<string>;
+  platform?: NodeJS.Platform;
+}
+
+export const FRPC_PREREQ = {
+  name: "frpc",
+  kind: "binary" as const,
+  requiresSudo: false,
+  description:
+    "frp client (auto-downloaded to the agent binary cache via /prereqs/install); spawned to open VibeTunnels",
+};
+
 /**
  * /prereqs routes — let the agent's first-run prerequisite flow report on and
- * auto-download frpc. `/status` reports presence via `resolveBinary` (cache or
- * PATH, absolute); `/install` downloads frpc into the agent binary cache via
- * `installBinary` when absent, with a manual pendingSudo fallback on failure.
+ * auto-download frpc. `/status` reports presence via `VIBETUNNELS_FRPC_PATH`,
+ * the agent binary cache, or PATH; `/install` downloads frpc into the agent
+ * binary cache via `installBinary` when absent, with actionable manual fallback
+ * instructions on failure.
  */
-function createPrereqsRoutes() {
+export function createPrereqsRoutes(deps: FrpcPrereqsDeps = {}) {
+  const resolveFrpc = deps.resolveFrpc ?? (() => resolveFrpcBinarySync());
+  const installFrpc = deps.installFrpc ?? installBinary;
+  const platform = deps.platform ?? process.platform;
+
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const frpc = resolveBinary("frpc");
+      const frpc = resolveFrpc();
       return {
         satisfied: !!frpc,
         missing: frpc
           ? []
           : [
               {
-                name: "frpc",
-                kind: "binary" as const,
-                requiresSudo: false,
-                detected: undefined,
+                ...FRPC_PREREQ,
+                description: formatFrpcInstallMessage(platform),
+                detected:
+                  "frpc binary not found in VIBETUNNELS_FRPC_PATH, agent binary cache, or PATH",
               },
             ],
       };
     })
     .post("/install", async () => {
-      // Already resolvable (cache or PATH)? Nothing to do.
-      if (resolveBinary("frpc")) {
+      // Already resolvable (VIBETUNNELS_FRPC_PATH, cache, or PATH)? Nothing to do.
+      if (resolveFrpc()) {
         return { ok: true, installed: [], pendingSudo: [], errors: [] };
       }
       // Auto-download frpc into the agent binary cache. No sudo: the cache
       // lives under the user's home dir.
       try {
-        await installBinary({
+        await installFrpc({
           name: "frpc",
           downloads: FRPC_DOWNLOADS,
-          versionMatcher: "frpc version|frp version",
+          versionArgs: ["-v"],
+          versionMatcher: "\\d+\\.\\d+",
         });
         return {
           ok: true,
@@ -138,13 +163,12 @@ function createPrereqsRoutes() {
       } catch (err) {
         // Auto-download failed (offline, unsupported arch) — fall back to a
         // manual instruction so the operator can still recover.
-        const message = err instanceof Error ? err.message : String(err);
-        const manual =
-          process.platform === "darwin"
-            ? "brew install frp"
-            : process.platform === "win32"
-              ? "scoop install frpc    # or download from https://github.com/fatedier/frp/releases"
-              : "download frp from https://github.com/fatedier/frp/releases and place frpc on your PATH (or set VIBETUNNELS_FRPC_PATH)";
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const manual = manualFrpcInstallCommand(platform);
+        const guidance = formatFrpcInstallMessage(
+          platform,
+          `frpc auto-download failed: ${rawMessage}`,
+        );
         return {
           ok: false,
           installed: [],
@@ -152,10 +176,15 @@ function createPrereqsRoutes() {
             {
               name: "frpc",
               command: manual,
-              reason: `frpc auto-download failed: ${message}`,
+              reason: guidance,
             },
           ],
-          errors: [message],
+          errors: [
+            {
+              name: "frpc",
+              message: guidance,
+            },
+          ],
         };
       }
     })
@@ -215,15 +244,7 @@ export const createPlugin: VibePluginFactory = (
     // thin agent never hardcodes a vibetunnels domain in its url-security layer.
     tunnelDomainSuffixes: [".vibetunnels.com"],
 
-    prerequisites: [
-      {
-        name: "frpc",
-        kind: "binary",
-        requiresSudo: false,
-        description:
-          "frp client (auto-downloaded to the agent binary cache); spawned to open tunnels",
-      },
-    ],
+    prerequisites: [FRPC_PREREQ],
 
     providers: {},
 
@@ -292,5 +313,10 @@ export const createPlugin: VibePluginFactory = (
   return plugin;
 };
 
+export {
+  formatFrpcInstallMessage,
+  manualFrpcInstallCommand,
+  resolveFrpcBinarySync,
+} from "./frpc-binary.js";
 export { VibeTunnelsProvider } from "./provider.js";
 export * from "./types.js";

@@ -23,15 +23,58 @@ export class FrpcNotFoundError extends Error {
   }
 }
 
-export async function resolveFrpcBinary(): Promise<string> {
-  const envPath = process.env["VIBETUNNELS_FRPC_PATH"];
-  if (envPath && existsSync(envPath)) return envPath;
+/**
+ * Pick the OS-appropriate manual install command for `frpc` when automatic
+ * download is unavailable (offline host, unsupported architecture, etc.).
+ */
+export function manualFrpcInstallCommand(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "darwin") return "brew install frp";
+  if (platform === "win32") {
+    return "scoop install frpc    # or download from https://github.com/fatedier/frp/releases";
+  }
+  return "download frp from https://github.com/fatedier/frp/releases and place frpc on your PATH (or set VIBETUNNELS_FRPC_PATH)";
+}
 
-  const resolved = resolveBinary("frpc");
+/**
+ * Build an actionable error / prerequisite description for a missing `frpc`
+ * binary.
+ */
+export function formatFrpcInstallMessage(
+  platform: NodeJS.Platform = process.platform,
+  reason?: string,
+): string {
+  const prefix = reason ? `${reason}. ` : "";
+  const manual = manualFrpcInstallCommand(platform);
+  return (
+    `${prefix}Run \`vibe plugin prereqs @vibecontrols/vibe-plugin-tunnel-vibetunnels\` ` +
+    `(or POST /api/tunnel-vibetunnels/prereqs/install) to auto-download frpc, ` +
+    `or install it manually (${manual}) and set VIBETUNNELS_FRPC_PATH if outside PATH.`
+  );
+}
+
+/**
+ * Synchronous binary resolution checking `VIBETUNNELS_FRPC_PATH` first, then
+ * the VibeControls agent binary cache and `PATH` via the SDK helper.
+ */
+export function resolveFrpcBinarySync(
+  env: NodeJS.ProcessEnv = process.env,
+  fileExists: (path: string) => boolean = existsSync,
+  sdkResolve: (name: string) => string | null = (name) => resolveBinary(name),
+): string | null {
+  const envPath = env["VIBETUNNELS_FRPC_PATH"]?.trim();
+  if (envPath && fileExists(envPath)) return envPath;
+
+  return sdkResolve("frpc");
+}
+
+export async function resolveFrpcBinary(): Promise<string> {
+  const resolved = resolveFrpcBinarySync();
   if (resolved) return resolved;
 
   throw new FrpcNotFoundError(
-    "frpc is not installed. Restart the agent so it downloads frpc automatically, or install frpc yourself and set VIBETUNNELS_FRPC_PATH to its full path.",
+    formatFrpcInstallMessage(process.platform, "frpc is not installed"),
   );
 }
 
