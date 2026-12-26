@@ -31,6 +31,7 @@ import {
 } from "@vibecontrols/plugin-sdk/install";
 
 import {
+  describeFrpcDownloadFailure,
   formatFrpcInstallMessage,
   manualFrpcInstallCommand,
   resolveFrpcBinarySync,
@@ -163,11 +164,10 @@ export function createPrereqsRoutes(deps: FrpcPrereqsDeps = {}) {
       } catch (err) {
         // Auto-download failed (offline, unsupported arch) — fall back to a
         // manual instruction so the operator can still recover.
-        const rawMessage = err instanceof Error ? err.message : String(err);
         const manual = manualFrpcInstallCommand(platform);
         const guidance = formatFrpcInstallMessage(
           platform,
-          `frpc auto-download failed: ${rawMessage}`,
+          describeFrpcDownloadFailure(err, platform),
         );
         return {
           ok: false,
@@ -314,6 +314,7 @@ export const createPlugin: VibePluginFactory = (
 };
 
 export {
+  describeFrpcDownloadFailure,
   formatFrpcInstallMessage,
   manualFrpcInstallCommand,
   resolveFrpcBinarySync,
