@@ -277,9 +277,9 @@ describe("provider: CA file and stored sign-in", () => {
         join(tempRoot, "plugins", "tunnel-vibetunnels", "trusted-roots.pem"),
       ),
     ).toBe(true);
-    expect(store.get(`${STORAGE_NS}:http-password:${tunnelId}`)).toBe(
-      visitorPassword,
-    );
+    // The visitor password is never stored by the plugin (BOFF-26436).
+    expect(store.has(`${STORAGE_NS}:http-password:${tunnelId}`)).toBe(false);
+    expect(JSON.stringify([...store.values()])).not.toContain(visitorPassword);
 
     await provider.delete(tunnelId);
     expect(store.has(`${STORAGE_NS}:http-password:${tunnelId}`)).toBe(false);

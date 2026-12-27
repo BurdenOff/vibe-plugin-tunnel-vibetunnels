@@ -74,7 +74,7 @@ describe("BOFF-17643: VibeTunnels token confidentiality, permissions, and config
     };
   }
 
-  it("keeps auth token out of TOML file, sets 0o700/0o600 permissions, and stores token in encrypted storage", async () => {
+  it("keeps auth token out of TOML file, sets 0o700/0o600 permissions, and never stores the token (BOFF-26436)", async () => {
     const { provider, store } = makeProvider();
     const session = await provider.issueSession(samplePayload("tun-sec-1"));
     const configPath = session.credentials?.["configPath"] as string;
@@ -85,8 +85,9 @@ describe("BOFF-17643: VibeTunnels token confidentiality, permissions, and config
     expect(content).not.toContain(synthToken);
     expect(content).toContain('token = "{{ .Envs.VIBE_FRPC_AUTH_TOKEN }}"');
 
-    // Token IS stored in encrypted agent storage.
-    expect(store.get(`${STORAGE_NS}:token:tun-sec-1`)).toBe(synthToken);
+    // The token stays in memory until the start; it is never stored (BOFF-26436).
+    expect(store.has(`${STORAGE_NS}:token:tun-sec-1`)).toBe(false);
+    expect(JSON.stringify([...store.values()])).not.toContain(synthToken);
 
     // Explicit owner-only permissions on directory (0o700) and file (0o600).
     if (process.platform !== "win32") {

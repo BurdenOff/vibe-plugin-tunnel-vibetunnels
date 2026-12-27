@@ -47,6 +47,16 @@ function isProcessAlive(pid: number | undefined): boolean {
 const KEY_TOKEN_PREFIX = "token:";
 const KEY_SESSION_TOKEN_PREFIX = "session-token:";
 const KEY_HTTP_PASSWORD_PREFIX = "http-password:";
+
+/** The secrets of one issued session, between issueSession and start (BOFF-26436). */
+interface PendingSessionSecrets {
+  token: string;
+  sessionToken?: string;
+  httpPassword?: string;
+}
+
+/** Why a tunnel stopped, kept on the tunnel record so a restart can tell them apart. */
+export type TunnelStopReason = "requested" | "expired" | "agent-shutdown";
 const TRUSTED_ROOTS_FILE = "trusted-roots.pem";
 const SAFE_TUNNEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const KILL_CONFIRM_MS = 500;
@@ -300,6 +310,13 @@ export class VibeTunnelsProvider implements TunnelProvider {
   readonly name = PROVIDER_NAME;
 
   private readonly processes = new Map<string, Subprocess>();
+  /**
+   * Secrets of the session the service issued last, kept in memory only until the start that
+   * follows it (BOFF-26436). They are never written to storage: a session token is single use
+   * for a start, and after an agent restart, update or crash the service issues a new session,
+   * so a stored token could only be misused.
+   */
+  private readonly pendingSecrets = new Map<string, PendingSessionSecrets>();
   /** Tunnel IDs being stopped intentionally — their exits are not crashes. */
   private readonly intentionalStops = new Set<string>();
   /** Per-tunnel expiry timers enforcing `expiresAt` locally (BOFF-25831). */
@@ -461,6 +478,11 @@ export class VibeTunnelsProvider implements TunnelProvider {
 
   async issueSession(req: IssueSessionRequest): Promise<TunnelSessionInfo> {
     const hint = extractFrpsHint(req);
+    if (!hint.token) {
+      throw new Error(
+        "issueSession needs the server token in controlPlanePayload; start the tunnel from VibeControls",
+      );
+    }
     // Key agent-side storage by the backend tunnel id when the control
     // plane provides one. Without this the agent mints a random UUID and
     // the backend's subsequent stop/start calls (which use the backend
@@ -512,6 +534,12 @@ export class VibeTunnelsProvider implements TunnelProvider {
       customDomains,
     });
 
+    // A new session replaces the one the tunnel runs on: its frpc process ends first, so the
+    // following start really starts the tunnel on the new session (BOFF-26436).
+    if (this.processes.has(tunnelId)) {
+      await this.stop(tunnelId);
+    }
+
     writeFileSync(configPath, toml, { encoding: "utf-8", mode: 0o600 });
     try {
       chmodSync(configPath, 0o600);
@@ -520,37 +548,15 @@ export class VibeTunnelsProvider implements TunnelProvider {
     }
 
     try {
-      // Persist the frps auth token and per-session hook token exclusively in
-      // encrypted agent storage (BOFF-17643, BOFF-26435).
-      await this.storage.set(
-        STORAGE_NS,
-        KEY_TOKEN_PREFIX + tunnelId,
-        hint.token,
-      );
-      if (hint.sessionToken) {
-        await this.storage.set(
-          STORAGE_NS,
-          KEY_SESSION_TOKEN_PREFIX + tunnelId,
-          hint.sessionToken,
-        );
-      } else {
-        await this.storage
-          .delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId)
-          .catch(() => undefined);
-      }
-      // The visitor sign-in password stays in encrypted storage and reaches
-      // frpc through the environment, never the TOML file (BOFF-26435).
-      if (hint.httpUser && hint.httpPassword) {
-        await this.storage.set(
-          STORAGE_NS,
-          KEY_HTTP_PASSWORD_PREFIX + tunnelId,
-          hint.httpPassword,
-        );
-      } else {
-        await this.storage
-          .delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId)
-          .catch(() => undefined);
-      }
+      // The session secrets stay in memory until the start that follows; nothing is stored for
+      // reuse (BOFF-26436). Tokens an older release stored are removed.
+      await this.forgetStoredSecrets(tunnelId);
+      this.pendingSecrets.set(tunnelId, {
+        token: hint.token,
+        ...(hint.sessionToken && { sessionToken: hint.sessionToken }),
+        ...(hint.httpUser &&
+          hint.httpPassword && { httpPassword: hint.httpPassword }),
+      });
 
       const nowMs = this.now();
       const expiresAt = resolveSessionExpiry(req, nowMs);
@@ -597,16 +603,21 @@ export class VibeTunnelsProvider implements TunnelProvider {
       return session;
     } catch (err) {
       safeUnlinkConfig(configPath);
-      await this.storage
-        .delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId)
-        .catch(() => undefined);
-      await this.storage
-        .delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId)
-        .catch(() => undefined);
-      await this.storage
-        .delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId)
-        .catch(() => undefined);
+      this.pendingSecrets.delete(tunnelId);
       throw err;
+    }
+  }
+
+  /** Removes session secrets that releases before BOFF-26436 kept in storage. */
+  private async forgetStoredSecrets(tunnelId: string): Promise<void> {
+    for (const prefix of [
+      KEY_TOKEN_PREFIX,
+      KEY_SESSION_TOKEN_PREFIX,
+      KEY_HTTP_PASSWORD_PREFIX,
+    ]) {
+      await this.storage
+        .delete(STORAGE_NS, prefix + tunnelId)
+        .catch(() => undefined);
     }
   }
 
@@ -653,19 +664,20 @@ export class VibeTunnelsProvider implements TunnelProvider {
         `Tunnel ${tunnelId} has no configPath — re-issue session`,
       );
     }
+    // Only a session the service issued since this agent started can start the tunnel. After an
+    // agent restart, update or crash the service issues a new one and starts the tunnel again
+    // with it (BOFF-26436).
+    const secrets = this.pendingSecrets.get(tunnelId);
+    if (!secrets) {
+      throw new Error(
+        `Tunnel ${tunnelId} has no session from the service; VibeControls starts it again with a new session`,
+      );
+    }
     const frpcPath = await resolveFrpcBinary();
-    const storedToken = await this.storage.get(
-      STORAGE_NS,
-      KEY_TOKEN_PREFIX + tunnelId,
-    );
-    const storedSessionToken = await this.storage.get(
-      STORAGE_NS,
-      KEY_SESSION_TOKEN_PREFIX + tunnelId,
-    );
-    const storedHttpPassword = await this.storage.get(
-      STORAGE_NS,
-      KEY_HTTP_PASSWORD_PREFIX + tunnelId,
-    );
+    this.pendingSecrets.delete(tunnelId);
+    const storedToken = secrets.token;
+    const storedSessionToken = secrets.sessionToken;
+    const storedHttpPassword = secrets.httpPassword;
 
     this.log.info(`Spawning frpc for tunnel ${tunnelId}`);
     const frpcEnv: Record<string, string | undefined> = { ...process.env };
@@ -740,10 +752,14 @@ export class VibeTunnelsProvider implements TunnelProvider {
     return active;
   }
 
-  async stop(tunnelId: string): Promise<void> {
+  async stop(
+    tunnelId: string,
+    reason: TunnelStopReason = "requested",
+  ): Promise<void> {
     this.intentionalStops.add(tunnelId);
+    this.pendingSecrets.delete(tunnelId);
     try {
-      await this.stopInternal(tunnelId);
+      await this.stopInternal(tunnelId, { reason });
     } finally {
       this.intentionalStops.delete(tunnelId);
     }
@@ -835,9 +851,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
 
     await this.saveTunnels(tunnels.filter((t) => t.id !== tunnelId));
     await this.storage.delete(STORAGE_NS, KEY_SESSIONS_PREFIX + tunnelId);
-    await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
-    await this.storage.delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId);
-    await this.storage.delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId);
+    await this.forgetStoredSecrets(tunnelId);
 
     safeUnlinkConfig(metaConfigPath);
     if (SAFE_TUNNEL_ID_RE.test(tunnelId) && !tunnelId.includes("..")) {
@@ -860,9 +874,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
     if (SAFE_TUNNEL_ID_RE.test(tunnelId) && !tunnelId.includes("..")) {
       safeUnlinkConfig(resolveSafeConfigPath(tunnelId));
     }
-    await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
-    await this.storage.delete(STORAGE_NS, KEY_SESSION_TOKEN_PREFIX + tunnelId);
-    await this.storage.delete(STORAGE_NS, KEY_HTTP_PASSWORD_PREFIX + tunnelId);
+    await this.forgetStoredSecrets(tunnelId);
 
     // Without a fresh controlPlanePayload from the backend we cannot
     // re-issue here. The caller (backend) is expected to mint a new
@@ -1195,7 +1207,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
 
     for (const id of ids) {
       try {
-        await this.stop(id);
+        await this.stop(id, "agent-shutdown");
         this.log.info(`Stopped tunnel ${id} on shutdown`);
       } catch (err) {
         this.log.warn(
