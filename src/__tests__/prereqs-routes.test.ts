@@ -6,7 +6,10 @@ import { Elysia } from "elysia";
 import {
   createPlugin,
   createPrereqsRoutes,
+  describeFrpcDownloadFailure,
+  formatFrpcInstallMessage,
   FRPC_PREREQ,
+  manualFrpcInstallCommand,
   resolveFrpcBinarySync,
 } from "../index.js";
 
@@ -180,5 +183,97 @@ describe("prerequisite routes", () => {
     );
     expect(uninstallRes.status).toBe(200);
     expect(await uninstallRes.json()).toEqual({ ok: true });
+  });
+});
+
+/**
+ * BOFF-33917 Windows retest: Microsoft Defender quarantined the frp zip while
+ * it was written and the install answered only
+ * "EUNKNOWN: unknown error, open '...\\artifact'".
+ */
+describe("frpc download failures name the cause and the next step", () => {
+  function blocked(code: string): Error {
+    const err = new Error(
+      `${code}: unknown error, open 'C:\\Users\\u\\AppData\\Local\\Temp\\vibe-install-frpc-1\\artifact'`,
+    ) as Error & { code?: string };
+    err.code = code;
+    return err;
+  }
+
+  it("on Windows, a refused write points at Defender and Protection history", () => {
+    const text = describeFrpcDownloadFailure(blocked("EUNKNOWN"), "win32");
+    expect(text).toContain("(EUNKNOWN)");
+    expect(text).toContain("Microsoft Defender");
+    expect(text).toContain("Protection history");
+    expect(text).toContain(
+      "vibe plugin prereqs @vibecontrols/vibe-plugin-tunnel-vibetunnels install",
+    );
+    for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+      expect(describeFrpcDownloadFailure(blocked(code), "win32")).toContain(
+        "Microsoft Defender",
+      );
+    }
+  });
+
+  it("reads the code from the message when the error carries none", () => {
+    expect(
+      describeFrpcDownloadFailure(
+        new Error("EPERM: operation not permitted, copyfile"),
+        "win32",
+      ),
+    ).toContain("(EPERM)");
+    expect(
+      describeFrpcDownloadFailure(
+        "Operation did not complete successfully because the file contains a virus",
+        "win32",
+      ),
+    ).toContain("Microsoft Defender");
+  });
+
+  it("keeps other failures and other platforms as they are", () => {
+    expect(describeFrpcDownloadFailure(blocked("EUNKNOWN"), "linux")).toBe(
+      `frpc auto-download failed: ${blocked("EUNKNOWN").message}`,
+    );
+    expect(
+      describeFrpcDownloadFailure(new Error("download failed (503)"), "win32"),
+    ).toBe("frpc auto-download failed: download failed (503)");
+  });
+
+  it("the install answer gives the manual route, not the download again", async () => {
+    const app = new Elysia({ prefix: "/api/tunnel-vibetunnels" }).use(
+      createPrereqsRoutes({
+        resolveFrpc: () => null,
+        installFrpc: async () => {
+          throw blocked("EUNKNOWN");
+        },
+        platform: "win32",
+      }),
+    );
+    const res = await app.handle(
+      new Request("http://agent.local/api/tunnel-vibetunnels/prereqs/install", {
+        method: "POST",
+      }),
+    );
+    const body = (await res.json()) as {
+      ok: boolean;
+      pendingSudo: Array<{ name: string; command: string; reason: string }>;
+      errors: Array<{ name: string; message: string }>;
+    };
+    expect(body.ok).toBe(false);
+    expect(body.pendingSudo[0]?.command).toBe(
+      manualFrpcInstallCommand("win32"),
+    );
+    expect(body.pendingSudo[0]?.command).toContain("scoop install frp ");
+    const reason = body.pendingSudo[0]?.reason ?? "";
+    expect(reason).toContain("Microsoft Defender");
+    expect(reason).toContain("VIBETUNNELS_FRPC_PATH");
+    expect(reason).not.toContain("to auto-download frpc");
+    expect(body.errors[0]?.message).toBe(reason);
+  });
+
+  it("the missing-frpc description still offers the automatic download", () => {
+    expect(formatFrpcInstallMessage("linux")).toContain(
+      "vibe plugin prereqs @vibecontrols/vibe-plugin-tunnel-vibetunnels install",
+    );
   });
 });
