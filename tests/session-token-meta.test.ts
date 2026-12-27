@@ -239,7 +239,7 @@ describe("BOFF-26435: frp metadatas sessionToken contract", () => {
       };
     }
 
-    it("stores sessionToken in encrypted storage, keeps it out of TOML, and clears on delete/rotate", async () => {
+    it("never stores the session secrets and keeps them out of TOML (BOFF-26436)", async () => {
       const { provider, store } = makeProvider();
       const session = await provider.issueSession(samplePayload("tun-meta-1"));
       const configPath = session.credentials?.["configPath"] as string;
@@ -251,10 +251,10 @@ describe("BOFF-26435: frp metadatas sessionToken contract", () => {
       expect(toml).toContain(
         '[metadatas]\nsessionToken = "{{ .Envs.VIBE_FRPC_SESSION_TOKEN }}"',
       );
-      expect(store.get(`${STORAGE_NS}:token:tun-meta-1`)).toBe(wireToken);
-      expect(store.get(`${STORAGE_NS}:session-token:tun-meta-1`)).toBe(
-        sessionToken,
-      );
+      expect(store.has(`${STORAGE_NS}:token:tun-meta-1`)).toBe(false);
+      expect(store.has(`${STORAGE_NS}:session-token:tun-meta-1`)).toBe(false);
+      expect(JSON.stringify([...store.values()])).not.toContain(sessionToken);
+      expect(JSON.stringify([...store.values()])).not.toContain(wireToken);
 
       await provider.delete("tun-meta-1");
       expect(existsSync(configPath)).toBe(false);
@@ -262,9 +262,7 @@ describe("BOFF-26435: frp metadatas sessionToken contract", () => {
       expect(store.has(`${STORAGE_NS}:session-token:tun-meta-1`)).toBe(false);
 
       await provider.issueSession(samplePayload("tun-meta-rot"));
-      expect(store.get(`${STORAGE_NS}:session-token:tun-meta-rot`)).toBe(
-        sessionToken,
-      );
+      expect(store.has(`${STORAGE_NS}:session-token:tun-meta-rot`)).toBe(false);
       await expect(provider.rotate("tun-meta-rot")).rejects.toThrow(
         /rotate requires/,
       );
@@ -272,12 +270,14 @@ describe("BOFF-26435: frp metadatas sessionToken contract", () => {
       expect(store.has(`${STORAGE_NS}:session-token:tun-meta-rot`)).toBe(false);
     });
 
-    it("clears stale sessionToken when re-issuing without sessionToken and on failure", async () => {
+    it("removes a session token an older release stored, on re-issue and on failure", async () => {
       const { provider, store } = makeProvider();
+      // What a release before BOFF-26436 left in storage.
+      store.set(`${STORAGE_NS}:session-token:tun-reissue`, sessionToken);
+      store.set(`${STORAGE_NS}:token:tun-reissue`, wireToken);
       await provider.issueSession(samplePayload("tun-reissue", true));
-      expect(store.get(`${STORAGE_NS}:session-token:tun-reissue`)).toBe(
-        sessionToken,
-      );
+      expect(store.has(`${STORAGE_NS}:session-token:tun-reissue`)).toBe(false);
+      expect(store.has(`${STORAGE_NS}:token:tun-reissue`)).toBe(false);
 
       const session2 = await provider.issueSession(
         samplePayload("tun-reissue", false),
