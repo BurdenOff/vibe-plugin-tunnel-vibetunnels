@@ -22,8 +22,23 @@ tunnel provider.
 ## Requirements
 
 - `frpc` binary in `$PATH`, OR set `VIBETUNNELS_FRPC_PATH` to an
-  absolute path, OR let the plugin download a pinned build on first use
-  (cached under `~/.boff/vibecontrols/cache/frpc/`).
+  absolute path, OR let the plugin download a pinned, checksum-verified
+  build: `vibe plugin prereqs @vibecontrols/vibe-plugin-tunnel-vibetunnels install`
+  (the agent also runs this when the plugin is installed). The binary is
+  cached under `~/.boff/vibecontrols/tools/frpc/`.
+- `vibe plugin prereqs @vibecontrols/vibe-plugin-tunnel-vibetunnels status`
+  says whether frpc was found and, if not, what to do.
+
+### Windows and Microsoft Defender
+
+Microsoft Defender reports frp, the open-source client this plugin uses
+(https://github.com/fatedier/frp), as a threat and can quarantine the
+download while it is written. The install then says so and points at
+Windows Security > Virus & threat protection > Protection history. If you
+trust frp, allow it there and run the install again, or install it yourself
+(`scoop install frp`, or the `frp_<version>_windows_amd64.zip` release) and
+set `VIBETUNNELS_FRPC_PATH` to the full path of `frpc.exe`. The plugin never
+changes Defender settings itself.
 
 ## How it works
 
