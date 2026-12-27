@@ -62,7 +62,7 @@
   "bugs": {
     "url": "https://github.com/BurdenOff/vibe-plugin-tunnel-vibetunnels/issues"
   },
-  "homepage": "https://vibetunnels.com",
+  "homepage": "https://vibecontrols.com/plugins/tunnel-vibetunnels",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
