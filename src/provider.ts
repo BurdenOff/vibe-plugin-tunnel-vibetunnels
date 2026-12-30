@@ -22,7 +22,11 @@ import {
 import type { HostServices } from "@vibecontrols/plugin-sdk/contract";
 
 import { buildFrpcConfig, extractFrpsHint } from "./frpc-config.js";
-import { resolveFrpcBinary, verifyFrpc } from "./frpc-binary.js";
+import {
+  ensureFrpcBinary,
+  resolveFrpcBinary,
+  verifyFrpc,
+} from "./frpc-binary.js";
 import { VIBETUNNELS_TRUSTED_ROOTS_PEM } from "./trusted-roots.js";
 import {
   KEY_TUNNELS,
@@ -673,7 +677,8 @@ export class VibeTunnelsProvider implements TunnelProvider {
         `Tunnel ${tunnelId} has no session from the service; VibeControls starts it again with a new session`,
       );
     }
-    const frpcPath = await resolveFrpcBinary();
+    // Downloads frpc on the first start of a fresh agent (BOFF-25835).
+    const frpcPath = await ensureFrpcBinary();
     this.pendingSecrets.delete(tunnelId);
     const storedToken = secrets.token;
     const storedSessionToken = secrets.sessionToken;

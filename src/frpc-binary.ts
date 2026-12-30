@@ -14,7 +14,63 @@
  */
 import { existsSync } from "node:fs";
 
-import { resolveBinary } from "@vibecontrols/plugin-sdk/install";
+import {
+  installBinary,
+  resolveBinary,
+  type BinaryDownload,
+  type InstallBinarySpec,
+  type ToolPlatform,
+} from "@vibecontrols/plugin-sdk/install";
+
+/**
+ * frp (fatedier/frp) release assets per platform. The provider downloads the
+ * correct archive to the agent's binary cache (~/.boff/vibecontrols/tools) via
+ * the SDK installer and extracts `frpc` from the versioned subdir within — so
+ * frpc is owned + installed by THIS plugin and the thin agent never installs
+ * it. frp's release assets do NOT publish a "latest" alias, so the version is
+ * pinned. Once cached the binary is reused.
+ */
+export const FRP_VER = "0.72.1";
+export const FRPC_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
+  "linux-x64": {
+    url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_linux_amd64.tar.gz`,
+    sha256: "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394",
+    archive: "tar.gz",
+    binaryWithinArchive: `frp_${FRP_VER}_linux_amd64/frpc`,
+  },
+  "linux-arm64": {
+    url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_linux_arm64.tar.gz`,
+    sha256: "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d",
+    archive: "tar.gz",
+    binaryWithinArchive: `frp_${FRP_VER}_linux_arm64/frpc`,
+  },
+  "darwin-x64": {
+    url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_darwin_amd64.tar.gz`,
+    sha256: "01fd607f73775a79dc7dd4288413b5e0f8efcf790182f05b6ea979e7d88ae039",
+    archive: "tar.gz",
+    binaryWithinArchive: `frp_${FRP_VER}_darwin_amd64/frpc`,
+  },
+  "darwin-arm64": {
+    url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_darwin_arm64.tar.gz`,
+    sha256: "05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc",
+    archive: "tar.gz",
+    binaryWithinArchive: `frp_${FRP_VER}_darwin_arm64/frpc`,
+  },
+  "win32-x64": {
+    url: `https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_windows_amd64.zip`,
+    sha256: "a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25",
+    archive: "zip",
+    binaryWithinArchive: `frp_${FRP_VER}_windows_amd64/frpc.exe`,
+  },
+};
+
+/** What the SDK installer needs to download and check frpc. */
+export const FRPC_INSTALL_SPEC: InstallBinarySpec = {
+  name: "frpc",
+  downloads: FRPC_DOWNLOADS,
+  versionArgs: ["-v"],
+  versionMatcher: "\\d+\\.\\d+",
+};
 
 export class FrpcNotFoundError extends Error {
   constructor(message: string) {
@@ -158,5 +214,50 @@ export async function verifyFrpc(
     return { ok: true, version: text.trim() };
   } catch (err) {
     return { ok: false, message: String(err) };
+  }
+}
+
+export interface EnsureFrpcDeps {
+  resolve?: () => string | null;
+  install?: (spec: InstallBinarySpec) => Promise<string>;
+  platform?: NodeJS.Platform;
+}
+
+let frpcDownload: Promise<string> | null = null;
+
+/**
+ * The frpc to start a tunnel with, downloaded into the agent binary cache on
+ * first use (BOFF-25835). Every agent installs this plugin by itself
+ * (BOFF-25822), but the first-run prerequisite step does not always run for
+ * it, so a fresh agent had the plugin without frpc and its first VibeTunnels
+ * start failed with "frpc is not installed". The download is the same one
+ * `/prereqs/install` does (pinned version, checked sha256); concurrent starts
+ * share one download. When it fails, the error says why and what to run.
+ */
+export async function ensureFrpcBinary(
+  deps: EnsureFrpcDeps = {},
+): Promise<string> {
+  const resolve = deps.resolve ?? (() => resolveFrpcBinarySync());
+  const install = deps.install ?? installBinary;
+  const platform = deps.platform ?? process.platform;
+
+  const existing = resolve();
+  if (existing) return existing;
+
+  if (!frpcDownload) {
+    frpcDownload = install(FRPC_INSTALL_SPEC).finally(() => {
+      frpcDownload = null;
+    });
+  }
+  try {
+    const installed = await frpcDownload;
+    return resolve() ?? installed;
+  } catch (err) {
+    throw new FrpcNotFoundError(
+      `frpc is not installed and could not be downloaded. ${formatFrpcInstallMessage(
+        platform,
+        describeFrpcDownloadFailure(err, platform),
+      )}`,
+    );
   }
 }
