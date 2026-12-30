@@ -127,6 +127,8 @@ export interface VibeTunnelsProviderOptions {
   isAlive?: (pid: number) => boolean;
   /** Injectable graceful kill helper (tests). */
   killPid?: (pid: number, graceMs: number) => Promise<void>;
+  /** Injectable frpc resolution and first-use download (tests). */
+  ensureFrpc?: () => Promise<string>;
 }
 
 export interface ExpirySweepResult {
@@ -321,6 +323,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
    * so a stored token could only be misused.
    */
   private readonly pendingSecrets = new Map<string, PendingSessionSecrets>();
+  private readonly ensureFrpc: () => Promise<string>;
   /** Tunnel IDs being stopped intentionally — their exits are not crashes. */
   private readonly intentionalStops = new Set<string>();
   /** Per-tunnel expiry timers enforcing `expiresAt` locally (BOFF-25831). */
@@ -351,6 +354,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
     this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
     this.isAlive = options.isAlive ?? ((pid) => isProcessAlive(pid));
     this.killPid = options.killPid ?? sdkGracefulKill;
+    this.ensureFrpc = options.ensureFrpc ?? (() => ensureFrpcBinary());
   }
 
   /**
@@ -678,7 +682,15 @@ export class VibeTunnelsProvider implements TunnelProvider {
       );
     }
     // Downloads frpc on the first start of a fresh agent (BOFF-25835).
-    const frpcPath = await ensureFrpcBinary();
+    const frpcPath = await this.ensureFrpc();
+    // The download can take a while. A stop, a shutdown, a newer session or a
+    // concurrent start that already used this session wins: this start ends
+    // without spawning frpc (Codex review of #12).
+    if (this.pendingSecrets.get(tunnelId) !== secrets) {
+      throw new Error(
+        `Tunnel ${tunnelId} was stopped or given a new session while frpc was being prepared; it was not started`,
+      );
+    }
     this.pendingSecrets.delete(tunnelId);
     const storedToken = secrets.token;
     const storedSessionToken = secrets.sessionToken;

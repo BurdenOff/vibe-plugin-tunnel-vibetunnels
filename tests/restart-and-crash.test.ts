@@ -30,7 +30,10 @@ function makeStore(): Map<string, string> {
 }
 
 /** A provider on the given storage, the way the agent builds one at every start. */
-function makeProvider(store: Map<string, string>): VibeTunnelsProvider {
+function makeProvider(
+  store: Map<string, string>,
+  ensureFrpc?: () => Promise<string>,
+): VibeTunnelsProvider {
   const storage = {
     get: async (ns: string, key: string) => store.get(`${ns}:${key}`) ?? null,
     set: async (ns: string, key: string, value: string) => {
@@ -44,7 +47,11 @@ function makeProvider(store: Map<string, string>): VibeTunnelsProvider {
   };
   return new VibeTunnelsProvider(
     { storage, logger: undefined } as unknown as HostServices,
-    { killGraceMs: 200, expirySweepIntervalMs: 60_000 },
+    {
+      killGraceMs: 200,
+      expirySweepIntervalMs: 60_000,
+      ...(ensureFrpc ? { ensureFrpc } : {}),
+    },
   );
 }
 
@@ -201,6 +208,65 @@ exec sleep 30
     const second = await provider.start("tun-replace");
     expect(second.pid).not.toBe(first.pid);
     expect(isAlive(second.pid)).toBe(true);
+    expect(readFileSync(envOut, "utf-8")).toContain(
+      `SESSION=${SECOND_SESSION}`,
+    );
+  });
+
+  it("a stop while frpc is still downloading keeps the tunnel stopped (BOFF-25835)", async () => {
+    let finishDownload: () => void = () => undefined;
+    const downloaded = new Promise<void>((resolve) => {
+      finishDownload = resolve;
+    });
+    let downloadStarted: () => void = () => undefined;
+    const downloading = new Promise<void>((resolve) => {
+      downloadStarted = resolve;
+    });
+    const provider = track(
+      makeProvider(makeStore(), async () => {
+        downloadStarted();
+        await downloaded;
+        return process.env["VIBETUNNELS_FRPC_PATH"] as string;
+      }),
+    );
+    await provider.issueSession(payload("tun-download", FIRST_SESSION));
+    const starting = provider.start("tun-download");
+    await downloading;
+    await provider.stop("tun-download");
+    finishDownload();
+    await expect(starting).rejects.toThrow(/while frpc was being prepared/);
+    expect((await provider.getStatus("tun-download"))?.status).toBe("stopped");
+    expect(() => readFileSync(envOut, "utf-8")).toThrow();
+  });
+
+  it("a new session during the download starts only on that new session (BOFF-25835)", async () => {
+    let finishDownload: () => void = () => undefined;
+    const downloaded = new Promise<void>((resolve) => {
+      finishDownload = resolve;
+    });
+    let downloadStarted: () => void = () => undefined;
+    const downloading = new Promise<void>((resolve) => {
+      downloadStarted = resolve;
+    });
+    let slow = true;
+    const provider = track(
+      makeProvider(makeStore(), async () => {
+        if (slow) {
+          downloadStarted();
+          await downloaded;
+        }
+        return process.env["VIBETUNNELS_FRPC_PATH"] as string;
+      }),
+    );
+    await provider.issueSession(payload("tun-swap", FIRST_SESSION));
+    const stale = provider.start("tun-swap");
+    await downloading;
+    await provider.issueSession(payload("tun-swap", SECOND_SESSION));
+    finishDownload();
+    await expect(stale).rejects.toThrow(/while frpc was being prepared/);
+    slow = false;
+    const started = await provider.start("tun-swap");
+    expect(started.status).toBe("active");
     expect(readFileSync(envOut, "utf-8")).toContain(
       `SESSION=${SECOND_SESSION}`,
     );
