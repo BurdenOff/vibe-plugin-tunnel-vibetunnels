@@ -691,6 +691,18 @@ export class VibeTunnelsProvider implements TunnelProvider {
         `Tunnel ${tunnelId} was stopped or given a new session while frpc was being prepared; it was not started`,
       );
     }
+    // The download may also outlast the tunnel's time limit (Codex review of
+    // #12): an expired tunnel is stopped, never started.
+    if (isTunnelExpired(info, this.now())) {
+      this.pendingSecrets.delete(tunnelId);
+      this.intentionalStops.add(tunnelId);
+      try {
+        await this.stopInternal(tunnelId, { reason: "expired" });
+      } finally {
+        this.intentionalStops.delete(tunnelId);
+      }
+      throw new Error(`Tunnel ${tunnelId} expired at ${expiresAt}`);
+    }
     this.pendingSecrets.delete(tunnelId);
     const storedToken = secrets.token;
     const storedSessionToken = secrets.sessionToken;
