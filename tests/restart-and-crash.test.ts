@@ -33,6 +33,7 @@ function makeStore(): Map<string, string> {
 function makeProvider(
   store: Map<string, string>,
   ensureFrpc?: () => Promise<string>,
+  now?: () => number,
 ): VibeTunnelsProvider {
   const storage = {
     get: async (ns: string, key: string) => store.get(`${ns}:${key}`) ?? null,
@@ -51,6 +52,7 @@ function makeProvider(
       killGraceMs: 200,
       expirySweepIntervalMs: 60_000,
       ...(ensureFrpc ? { ensureFrpc } : {}),
+      ...(now ? { now } : {}),
     },
   );
 }
@@ -236,6 +238,40 @@ exec sleep 30
     finishDownload();
     await expect(starting).rejects.toThrow(/while frpc was being prepared/);
     expect((await provider.getStatus("tun-download"))?.status).toBe("stopped");
+    expect(() => readFileSync(envOut, "utf-8")).toThrow();
+  });
+
+  it("a tunnel whose time runs out during the download is stopped, not started (BOFF-25835)", async () => {
+    let clock = Date.parse("2026-12-30T06:00:00Z");
+    let finishDownload: () => void = () => undefined;
+    const downloaded = new Promise<void>((resolve) => {
+      finishDownload = resolve;
+    });
+    let downloadStarted: () => void = () => undefined;
+    const downloading = new Promise<void>((resolve) => {
+      downloadStarted = resolve;
+    });
+    const provider = track(
+      makeProvider(
+        makeStore(),
+        async () => {
+          downloadStarted();
+          await downloaded;
+          return process.env["VIBETUNNELS_FRPC_PATH"] as string;
+        },
+        () => clock,
+      ),
+    );
+    await provider.issueSession({
+      ...payload("tun-expire", FIRST_SESSION),
+      expiresAt: "2026-12-30T06:01:00Z",
+    });
+    const starting = provider.start("tun-expire");
+    await downloading;
+    clock = Date.parse("2026-12-30T06:02:00Z");
+    finishDownload();
+    await expect(starting).rejects.toThrow(/expired at/);
+    expect((await provider.getStatus("tun-expire"))?.status).toBe("stopped");
     expect(() => readFileSync(envOut, "utf-8")).toThrow();
   });
 
